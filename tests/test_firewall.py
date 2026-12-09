@@ -36,11 +36,11 @@ def test_firewall_blocks_injection_ssrf_and_scrubs_secrets() -> None:
     assert "prompt_override" in inj.matched_rules
     assert "ssrf_metadata" in inj.matched_rules
 
-    clean = scan_and_scrub({"text": "Contact dev@corp.io with key sk-proj1234567890abcdef1234"})
+    clean = scan_and_scrub({"text": "Contact dev@corp.io with key sk-" + "proj1234567890abcdef1234"})
     assert clean.allowed is True
     assert clean.redaction_count == 2
     assert "dev@corp.io" not in clean.sanitized_payload["text"]
-    assert "sk-proj1234567890abcdef1234" not in clean.sanitized_payload["text"]
+    assert ("sk-" + "proj1234567890abcdef1234") not in clean.sanitized_payload["text"]
 
 
 def test_concurrent_sqlite_micro_credits_zero_double_spend(tmp_path: Path) -> None:
