@@ -18,9 +18,9 @@ Zero dependency Python 3.12 reverse proxy and security gateway for Model Context
 PYTHONPATH=src python3 -m mcp_firewall.server --port 8091
 ruff check .
 mypy --strict src
-PYTHONPATH=src pytest -q
+pytest -q
 ```
 
 ## License
 
-MIT License. Copyright (c) 2026 Nahian Akhtar, Subvenyx Systems International.
+Apache License, Version 2.0. Copyright (c) 2026 Nahian Akhtar, Subvenyx Systems International.
