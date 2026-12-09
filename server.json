@@ -1,0 +1,16 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-10-17/server.schema.json",
+  "name": "io.github.nahianakhtar/limesis",
+  "description": "Deterministic Security Policy and Billing Firewall for MCP",
+  "version": "1.0.0",
+  "repository": {
+    "url": "https://github.com/nahianakhtar/Limesis",
+    "source": "github"
+  },
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "http://127.0.0.1:8091/mcp"
+    }
+  ]
+}
