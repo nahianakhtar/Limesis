@@ -1,0 +1,28 @@
+name: SLSA Build Provenance Attestation
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+  attestations: write
+
+jobs:
+  attest:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Create deterministic source archive
+        run: |
+          git archive --format=tar.gz --output=release-source.tar.gz HEAD
+          sha256sum release-source.tar.gz > release-source.tar.gz.sha256
+
+      - name: Attest SLSA v1.0 build provenance
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: "release-source.tar.gz"

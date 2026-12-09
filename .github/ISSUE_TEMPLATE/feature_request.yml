@@ -1,0 +1,19 @@
+name: Enhancement Proposal
+description: Propose a verifiable protocol extension, formal proof invariant, or benchmark suite
+title: "[Enhancement]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: motivation
+    attributes:
+      label: Engineering Motivation
+      description: Describe the concrete problem or standard addressed by this proposal.
+    validations:
+      required: true
+  - type: textarea
+    id: verification
+    attributes:
+      label: Verification Criteria
+      description: Specify the deterministic unit tests or formal assertions that prove correctness.
+    validations:
+      required: true

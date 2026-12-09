@@ -1,0 +1,19 @@
+name: Bug Report
+description: Report a reproducible invariant failure, protocol mismatch, or deterministic regression
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Defect Summary
+      description: Concise description of the observed failure versus documented specification.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal Offline Reproduction
+      description: Exact command, input payload, and runtime version required to reproduce locally.
+    validations:
+      required: true
