@@ -183,3 +183,23 @@ def test_vercel_handler_exports_http_handler(tmp_path: Path) -> None:
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     assert issubclass(mod.handler, BaseHTTPRequestHandler)
+
+
+def test_per_tenant_policy_toml_burst_override_and_retry_after() -> None:
+    from mcp_firewall.engine import RationalTokenBucket
+
+    bucket = RationalTokenBucket(capacity_milli=10_000, refill_per_sec_milli=2_000)
+    policy_toml = """
+[tenants.tenant_strict]
+burst_tokens_per_minute = 2
+"""
+    applied = bucket.load_policy_toml(policy_toml)
+    assert applied == {"tenant_strict": 2}
+
+    t0 = 1_000_000_000
+    ok1, _, retry1 = bucket.consume("tenant_strict", cost_milli=1_000, now_ns=t0)
+    ok2, _, retry2 = bucket.consume("tenant_strict", cost_milli=1_000, now_ns=t0)
+    ok3, _, retry3 = bucket.consume("tenant_strict", cost_milli=1_000, now_ns=t0)
+    assert ok1 is True and retry1 == 0
+    assert ok2 is True and retry2 == 0
+    assert ok3 is False and retry3 >= 1

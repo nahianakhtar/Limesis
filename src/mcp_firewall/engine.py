@@ -114,27 +114,54 @@ def scan_and_scrub(payload: Any, *, block_on_injection: bool = True) -> Firewall
 
 
 class RationalTokenBucket:
-    """Exact integer milli-token rate limiter with zero floating-point drift."""
+    """Exact integer milli-token rate limiter with per-tenant policy TOML burst overrides and zero float drift."""
 
     def __init__(self, capacity_milli: int = 10_000, refill_per_sec_milli: int = 2_000) -> None:
         self.capacity_milli = capacity_milli
         self.refill_per_sec_milli = refill_per_sec_milli
         self._lock = threading.Lock()
         self._state: dict[str, tuple[int, int]] = {}  # key -> (tokens_milli, last_ns)
+        self._tenant_overrides: dict[str, tuple[int, int]] = {}  # key -> (cap_milli, refill_per_sec_milli)
+
+    def set_tenant_burst_override(self, tenant_key: str, burst_tokens_per_minute: int) -> None:
+        if burst_tokens_per_minute <= 0:
+            raise ValueError("burst_tokens_per_minute must be positive")
+        cap_milli = int(burst_tokens_per_minute) * 1_000
+        refill_milli = max(1, cap_milli // 60)
+        with self._lock:
+            self._tenant_overrides[tenant_key] = (cap_milli, refill_milli)
+            self._state.pop(tenant_key, None)
+
+    def load_policy_toml(self, toml_text: str) -> dict[str, int]:
+        import tomllib
+
+        data = tomllib.loads(toml_text)
+        applied: dict[str, int] = {}
+        tenants = data.get("tenants")
+        if isinstance(tenants, dict):
+            for tenant_key, cfg in tenants.items():
+                if isinstance(cfg, dict) and "burst_tokens_per_minute" in cfg:
+                    bpm = int(cfg["burst_tokens_per_minute"])
+                    self.set_tenant_burst_override(str(tenant_key), bpm)
+                    applied[str(tenant_key)] = bpm
+        return applied
 
     def consume(self, tenant_key: str, cost_milli: int = 1_000, now_ns: int | None = None) -> tuple[bool, int, int]:
         ts = time.monotonic_ns() if now_ns is None else now_ns
         with self._lock:
-            tokens, last_ns = self._state.get(tenant_key, (self.capacity_milli, ts))
+            cap_milli, refill_milli = self._tenant_overrides.get(
+                tenant_key, (self.capacity_milli, self.refill_per_sec_milli)
+            )
+            tokens, last_ns = self._state.get(tenant_key, (cap_milli, ts))
             elapsed_ns = max(0, ts - last_ns)
-            refilled = (elapsed_ns * self.refill_per_sec_milli) // 1_000_000_000
-            tokens = min(self.capacity_milli, tokens + refilled)
+            refilled = (elapsed_ns * refill_milli) // 1_000_000_000
+            tokens = min(cap_milli, tokens + refilled)
             if tokens >= cost_milli:
                 tokens -= cost_milli
                 self._state[tenant_key] = (tokens, ts)
                 return True, tokens, 0
             deficit = cost_milli - tokens
-            wait_ns = (deficit * 1_000_000_000 + self.refill_per_sec_milli - 1) // self.refill_per_sec_milli
+            wait_ns = (deficit * 1_000_000_000 + refill_milli - 1) // refill_milli
             retry_after_sec = max(1, math.ceil(wait_ns / 1_000_000_000))
             self._state[tenant_key] = (tokens, ts)
             return False, tokens, retry_after_sec
