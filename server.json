@@ -1,16 +1,57 @@
 {
-  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-10-17/server.schema.json",
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.nahianakhtar/limesis",
-  "description": "Deterministic Security Policy and Billing Firewall for MCP",
-  "version": "1.1.0",
+  "title": "Limesis MCP Security and Billing Firewall",
+  "description": "Deterministic security policy, DPoP auth, and microdollar billing firewall for MCP",
+  "version": "1.1.1",
+  "websiteUrl": "https://subvenyx.com/notes/Limesis.html",
   "repository": {
     "url": "https://github.com/nahianakhtar/Limesis",
     "source": "github"
   },
-  "remotes": [
+  "packages": [
     {
-      "type": "streamable-http",
-      "url": "http://127.0.0.1:8091/mcp"
+      "registryType": "oci",
+      "identifier": "ghcr.io/nahianakhtar/limesis:1.1.1",
+      "runtimeHint": "docker",
+      "transport": {
+        "type": "streamable-http",
+        "url": "http://localhost:8091/mcp"
+      },
+      "runtimeArguments": [
+        {
+          "type": "named",
+          "name": "-p",
+          "value": "127.0.0.1:8091:8091",
+          "description": "Publish the Limesis Streamable HTTP MCP endpoint on localhost:8091"
+        }
+      ],
+      "environmentVariables": [
+        {
+          "name": "UPSTREAM_MCP_URL",
+          "description": "Optional upstream Streamable HTTP MCP server URL to proxy and protect"
+        },
+        {
+          "name": "LIMESIS_TOKEN_SECRET",
+          "description": "HMAC signing secret for RFC 8693 attenuated subagent tokens",
+          "isSecret": true
+        },
+        {
+          "name": "POLAR_WEBHOOK_SECRET",
+          "description": "Polar Standard Webhooks signing secret for live entitlement top-ups",
+          "isSecret": true
+        },
+        {
+          "name": "STRIPE_WEBHOOK_SECRET",
+          "description": "Optional Stripe webhook signing secret for credit top-ups",
+          "isSecret": true
+        },
+        {
+          "name": "LIMESIS_THREAT_FEED",
+          "description": "Optional path to dynamic JSON prompt-injection threat feed file",
+          "format": "filepath"
+        }
+      ]
     }
   ]
 }

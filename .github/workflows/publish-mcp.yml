@@ -1,0 +1,138 @@
+name: Publish GHCR & MCP Registry
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to publish (for example v1.1.1)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  packages: write
+  id-token: write
+
+env:
+  MCP_PUBLISHER_VERSION: v1.8.34
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Resolve and guard release version
+        id: meta
+        run: |
+          set -euo pipefail
+          raw_tag="${{ inputs.tag || github.ref_name }}"
+          version="${raw_tag#v}"
+          if [[ ! "$raw_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Expected semantic tag vX.Y.Z, got: $raw_tag" >&2
+            exit 1
+          fi
+          manifest_ver="$(jq -r '.version' server.json)"
+          manifest_id="$(jq -r '.packages[0].identifier' server.json)"
+          expected_id="ghcr.io/nahianakhtar/limesis:${version}"
+          if [[ "$manifest_ver" != "$version" ]]; then
+            echo "server.json version ($manifest_ver) != tag version ($version)" >&2
+            exit 1
+          fi
+          if [[ "$manifest_id" != "$expected_id" ]]; then
+            echo "server.json package identifier ($manifest_id) != $expected_id" >&2
+            exit 1
+          fi
+          echo "tag=${raw_tag}" >> "$GITHUB_OUTPUT"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run lint, strict typing, and test suite
+        run: |
+          pip install ruff mypy pytest
+          ruff check .
+          mypy --strict src
+          PYTHONPATH=src pytest -q
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push OCI image to GHCR
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          provenance: false
+          tags: |
+            ghcr.io/nahianakhtar/limesis:${{ steps.meta.outputs.version }}
+            ghcr.io/nahianakhtar/limesis:latest
+          labels: |
+            io.modelcontextprotocol.server.name=io.github.nahianakhtar/limesis
+            org.opencontainers.image.source=https://github.com/nahianakhtar/Limesis
+            org.opencontainers.image.version=${{ steps.meta.outputs.version }}
+            org.opencontainers.image.licenses=Apache-2.0
+          annotations: |
+            index,manifest,manifest-descriptor:io.modelcontextprotocol.server.name=io.github.nahianakhtar/limesis
+            index,manifest,manifest-descriptor:org.opencontainers.image.source=https://github.com/nahianakhtar/Limesis
+
+      - name: Verify anonymous public GHCR visibility and MCP ownership label
+        run: |
+          set -euo pipefail
+          ver="${{ steps.meta.outputs.version }}"
+          tok="$(curl -fsS 'https://ghcr.io/token?scope=repository:nahianakhtar/limesis:pull' | jq -r '.token')"
+          status="$(curl -s -o /tmp/ghcr_manifest.json -w '%{http_code}' \
+            -H "Authorization: Bearer ${tok}" \
+            -H 'Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json' \
+            "https://ghcr.io/v2/nahianakhtar/limesis/manifests/${ver}")"
+          if [[ "$status" != "200" ]]; then
+            echo "GHCR image ghcr.io/nahianakhtar/limesis:${ver} is not publicly readable yet (HTTP ${status})." >&2
+            echo "Set GHCR package visibility to Public and re-run via workflow_dispatch before publishing immutable MCP Registry version." >&2
+            exit 1
+          fi
+          cfg_digest="$(jq -r '.config.digest' /tmp/ghcr_manifest.json)"
+          curl -fsSL -H "Authorization: Bearer ${tok}" \
+            "https://ghcr.io/v2/nahianakhtar/limesis/blobs/${cfg_digest}" -o /tmp/ghcr_config.json
+          got_label="$(jq -r '.config.Labels["io.modelcontextprotocol.server.name"]' /tmp/ghcr_config.json)"
+          if [[ "$got_label" != "io.github.nahianakhtar/limesis" ]]; then
+            echo "Unexpected OCI label: $got_label" >&2
+            exit 1
+          fi
+          echo "Verified public GHCR image and io.modelcontextprotocol.server.name=${got_label}"
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6
+
+      - name: Download, verify, validate, and publish to Official MCP Registry
+        run: |
+          set -euo pipefail
+          archive="mcp-publisher_linux_amd64.tar.gz"
+          base_url="https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}"
+          curl --fail --location --silent --show-error --output "$archive" "$base_url/$archive"
+          curl --fail --location --silent --show-error --output "$archive.sigstore.json" "$base_url/$archive.sigstore.json"
+          cosign verify-blob \
+            --bundle "$archive.sigstore.json" \
+            --certificate-identity "https://github.com/modelcontextprotocol/registry/.github/workflows/release.yml@refs/tags/${MCP_PUBLISHER_VERSION}" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+            "$archive"
+          tar xzf "$archive" mcp-publisher
+          rm -f "$archive" "$archive.sigstore.json"
+          ./mcp-publisher validate server.json
+          ./mcp-publisher login github-oidc
+          ./mcp-publisher publish
+          rm -f mcp-publisher

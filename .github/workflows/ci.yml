@@ -9,6 +9,9 @@ on:
 permissions:
   contents: read
 
+env:
+  MCP_PUBLISHER_VERSION: v1.8.34
+
 jobs:
   verify:
     runs-on: ubuntu-latest
@@ -21,3 +24,42 @@ jobs:
       - run: ruff check .
       - run: mypy --strict src
       - run: PYTHONPATH=src pytest -q
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6
+
+      - name: Validate server.json with Sigstore-verified mcp-publisher
+        run: |
+          set -euo pipefail
+          archive="mcp-publisher_linux_amd64.tar.gz"
+          base_url="https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}"
+          curl --fail --location --silent --show-error --output "$archive" "$base_url/$archive"
+          curl --fail --location --silent --show-error --output "$archive.sigstore.json" "$base_url/$archive.sigstore.json"
+          cosign verify-blob \
+            --bundle "$archive.sigstore.json" \
+            --certificate-identity "https://github.com/modelcontextprotocol/registry/.github/workflows/release.yml@refs/tags/${MCP_PUBLISHER_VERSION}" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+            "$archive"
+          tar xzf "$archive" mcp-publisher
+          rm -f "$archive" "$archive.sigstore.json"
+          ./mcp-publisher validate server.json
+          rm -f mcp-publisher
+
+      - name: Build and smoke-test OCI image
+        run: |
+          set -euo pipefail
+          docker build -t limesis-ci:test .
+          mcp_label="$(docker inspect -f '{{ index .Config.Labels "io.modelcontextprotocol.server.name" }}' limesis-ci:test)"
+          test "$mcp_label" = "io.github.nahianakhtar/limesis"
+          expected_ver="$(jq -r '.version' server.json)"
+          cid="$(docker run -d -p 127.0.0.1:8091:8091 limesis-ci:test)"
+          trap 'docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
+          for _ in $(seq 1 15); do
+            if curl -fsS http://127.0.0.1:8091/health >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          resp="$(curl -fsS -X POST http://127.0.0.1:8091/mcp -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"initialize"}')"
+          got_ver="$(printf '%s' "$resp" | jq -r '.result.serverInfo.version')"
+          test "$got_ver" = "$expected_ver"

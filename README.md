@@ -15,6 +15,14 @@ Zero dependency Python 3.12 reverse proxy and security gateway for Model Context
 
 ## Quickstart
 
+Run via Docker from GitHub Container Registry (`io.github.nahianakhtar/limesis` on the Official MCP Registry):
+
+```bash
+docker run --rm -p 127.0.0.1:8091:8091 ghcr.io/nahianakhtar/limesis:1.1.1
+```
+
+Or run directly from source:
+
 ```bash
 PYTHONPATH=src python3 -m mcp_firewall.server --port 8091
 ruff check .
