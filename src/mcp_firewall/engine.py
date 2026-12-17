@@ -240,6 +240,21 @@ class FirewallLedgerStore:
                     prev_hash TEXT NOT NULL,
                     entry_hash TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS dpop_jti_replay (
+                    jti TEXT PRIMARY KEY,
+                    jkt TEXT NOT NULL,
+                    expires_epoch INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS delegated_tokens (
+                    token_jti TEXT PRIMARY KEY,
+                    parent_api_key TEXT NOT NULL,
+                    jkt TEXT NOT NULL,
+                    allowed_tools_json TEXT NOT NULL,
+                    max_budget_micro INTEGER NOT NULL,
+                    spent_micro INTEGER NOT NULL DEFAULT 0,
+                    expires_epoch INTEGER NOT NULL,
+                    created_utc TEXT NOT NULL
+                );
                 """
             )
 
@@ -346,6 +361,192 @@ class FirewallLedgerStore:
                     "provider": provider,
                     "plan": plan,
                     "balance_micro": new_bal,
+                }
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def apply_entitlement_action(
+        self,
+        *,
+        event_id: str,
+        provider: str,
+        api_key: str,
+        action: str,
+        plan: str,
+        credit_micro: int = 0,
+        balance_micro: int = 0,
+    ) -> dict[str, Any]:
+        """Idempotently apply credit, set_balance (Polar meter sync), or revoke (cancel/refund)."""
+        if action == "credit":
+            return self.apply_credit_webhook(
+                event_id=event_id,
+                provider=provider,
+                api_key=api_key,
+                credit_micro=credit_micro,
+                plan=plan,
+            )
+        target_bal = 0 if action == "revoke" else max(0, int(balance_micro))
+        with self._write_lock, self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                existing = conn.execute(
+                    "SELECT event_id FROM webhook_events WHERE event_id = ?", (event_id,)
+                ).fetchone()
+                if existing is not None:
+                    row = conn.execute("SELECT * FROM tenants WHERE api_key = ?", (api_key,)).fetchone()
+                    conn.execute("COMMIT")
+                    return {
+                        "applied": False,
+                        "already_processed": True,
+                        "event_id": event_id,
+                        "balance_micro": int(row["balance_micro"]) if row else 0,
+                    }
+                now = utc_now()
+                row = conn.execute("SELECT * FROM tenants WHERE api_key = ?", (api_key,)).fetchone()
+                if row is None:
+                    conn.execute(
+                        "INSERT INTO tenants (api_key, plan, balance_micro, spent_micro, calls_total, updated_utc) VALUES (?, ?, ?, 0, 0, ?)",
+                        (api_key, plan, target_bal, now),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE tenants SET plan = ?, balance_micro = ?, updated_utc = ? WHERE api_key = ?",
+                        (plan, target_bal, now, api_key),
+                    )
+                conn.execute(
+                    "INSERT INTO webhook_events (event_id, provider, api_key, credit_micro, processed_utc) VALUES (?, ?, ?, ?, ?)",
+                    (event_id, provider, api_key, target_bal, now),
+                )
+                conn.execute("COMMIT")
+                return {
+                    "applied": True,
+                    "already_processed": False,
+                    "event_id": event_id,
+                    "provider": provider,
+                    "action": action,
+                    "plan": plan,
+                    "balance_micro": target_bal,
+                }
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def claim_dpop_jti(self, *, jti: str, jkt: str, expires_epoch: int, now_epoch: int) -> bool:
+        """Atomically record a DPoP proof jti and reject replays within its validity window."""
+        with self._write_lock, self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute("DELETE FROM dpop_jti_replay WHERE expires_epoch < ?", (now_epoch,))
+                cur = conn.execute(
+                    "INSERT OR IGNORE INTO dpop_jti_replay (jti, jkt, expires_epoch) VALUES (?, ?, ?)",
+                    (jti, jkt, expires_epoch),
+                )
+                conn.execute("COMMIT")
+                return cur.rowcount == 1
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def register_delegated_token(
+        self,
+        *,
+        token_jti: str,
+        parent_api_key: str,
+        jkt: str,
+        allowed_tools: list[str],
+        max_budget_micro: int,
+        expires_epoch: int,
+    ) -> dict[str, Any]:
+        """Register an attenuated RFC 8693 subagent token capped by parent balance and tool scope."""
+        if max_budget_micro <= 0:
+            raise ValueError("max_budget_micro must be positive")
+        with self._write_lock, self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                now = utc_now()
+                row = conn.execute("SELECT * FROM tenants WHERE api_key = ?", (parent_api_key,)).fetchone()
+                if row is None:
+                    conn.execute(
+                        "INSERT INTO tenants (api_key, plan, balance_micro, spent_micro, calls_total, updated_utc) VALUES (?, 'free_trial', ?, 0, 0, ?)",
+                        (parent_api_key, self.initial_free_micro, now),
+                    )
+                    parent_bal = self.initial_free_micro
+                else:
+                    parent_bal = int(row["balance_micro"])
+                if parent_bal <= 0:
+                    conn.execute("COMMIT")
+                    raise PermissionError("Parent tenant has zero available micro-credit balance")
+                effective_cap = min(max_budget_micro, parent_bal)
+                conn.execute(
+                    """
+                    INSERT INTO delegated_tokens
+                    (token_jti, parent_api_key, jkt, allowed_tools_json, max_budget_micro, spent_micro, expires_epoch, created_utc)
+                    VALUES (?, ?, ?, ?, ?, 0, ?, ?)
+                    """,
+                    (token_jti, parent_api_key, jkt, canonical_json(allowed_tools), effective_cap, expires_epoch, now),
+                )
+                conn.execute("COMMIT")
+                return {"token_jti": token_jti, "effective_budget_micro": effective_cap}
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def charge_delegated_micro(self, *, token_jti: str, cost_micro: int) -> tuple[bool, dict[str, Any]]:
+        """Atomically charge both the subagent delegated budget ceiling AND the parent tenant ledger."""
+        if cost_micro < 0:
+            raise ValueError("cost_micro cannot be negative")
+        with self._write_lock, self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                drow = conn.execute(
+                    "SELECT * FROM delegated_tokens WHERE token_jti = ?", (token_jti,)
+                ).fetchone()
+                if drow is None:
+                    conn.execute("COMMIT")
+                    return False, {"reason": "unknown_delegated_token", "shortfall_micro": cost_micro}
+                parent_key = str(drow["parent_api_key"])
+                max_bud = int(drow["max_budget_micro"])
+                d_spent = int(drow["spent_micro"])
+                d_rem = max_bud - d_spent
+                if d_rem < cost_micro:
+                    conn.execute("COMMIT")
+                    return False, {
+                        "plan": "delegated_subagent",
+                        "balance_micro": d_rem,
+                        "required_micro": cost_micro,
+                        "shortfall_micro": cost_micro - d_rem,
+                        "reason": "subagent_budget_cap_exceeded",
+                    }
+                prow = conn.execute("SELECT * FROM tenants WHERE api_key = ?", (parent_key,)).fetchone()
+                p_bal = int(prow["balance_micro"]) if prow else 0
+                if p_bal < cost_micro or prow is None:
+                    conn.execute("COMMIT")
+                    return False, {
+                        "plan": "delegated_subagent",
+                        "balance_micro": p_bal,
+                        "required_micro": cost_micro,
+                        "shortfall_micro": cost_micro - p_bal,
+                        "reason": "parent_balance_exhausted",
+                    }
+                now = utc_now()
+                new_p_bal = p_bal - cost_micro
+                new_d_spent = d_spent + cost_micro
+                conn.execute(
+                    "UPDATE tenants SET balance_micro = ?, spent_micro = ?, calls_total = ?, updated_utc = ? WHERE api_key = ?",
+                    (new_p_bal, int(prow["spent_micro"]) + cost_micro, int(prow["calls_total"]) + 1, now, parent_key),
+                )
+                conn.execute(
+                    "UPDATE delegated_tokens SET spent_micro = ? WHERE token_jti = ?",
+                    (new_d_spent, token_jti),
+                )
+                conn.execute("COMMIT")
+                return True, {
+                    "plan": "delegated_subagent",
+                    "parent_balance_micro": new_p_bal,
+                    "balance_micro": max_bud - new_d_spent,
+                    "charged_micro": cost_micro,
+                    "calls_total": int(prow["calls_total"]) + 1,
                 }
             except Exception:
                 conn.execute("ROLLBACK")

@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 import re
+import secrets
 import sys
 import time
 import urllib.error
@@ -12,8 +13,17 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
+from mcp_firewall.dpop import (
+    RFC8693_ACCESS_TOKEN_TYPE,
+    RFC8693_TOKEN_EXCHANGE_GRANT,
+    mint_delegated_token,
+    parse_polar_entitlement_event,
+    verify_delegated_token,
+    verify_dpop_proof,
+    verify_standard_webhook,
+)
 from mcp_firewall.engine import (
     DEFAULT_TOOL_PRICES_MICRO,
     MCP_PROTOCOL_VERSION,
@@ -118,9 +128,11 @@ def make_handler(
     stripe_secret: str,
     polar_secret: str,
     checkout_url: str,
+    token_secret: str = "",
     upstream_url: str = "",
     extra_rules: tuple[tuple[str, re.Pattern[str]], ...] = (),
 ) -> type[BaseHTTPRequestHandler]:
+    effective_token_secret = token_secret or os.environ.get("LIMESIS_TOKEN_SECRET", secrets.token_hex(32))
     class FirewallHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -139,8 +151,28 @@ def make_handler(
             if raw:
                 self.wfile.write(raw)
 
+        def _request_uri(self) -> str:
+            host_hdr = self.headers.get("Host", "").strip()
+            if not host_hdr:
+                addr = self.server.server_address
+                host_hdr = f"{addr[0]!s}:{addr[1]}" if isinstance(addr, tuple) and len(addr) >= 2 else "127.0.0.1"
+            proto = self.headers.get("X-Forwarded-Proto", "http").split(",")[0].strip().lower() or "http"
+            return f"{proto}://{host_hdr}{urlparse(self.path).path}"
+
         def do_GET(self) -> None:
             path = urlparse(self.path).path
+            if path == "/.well-known/oauth-authorization-server":
+                base = self._request_uri().removesuffix("/.well-known/oauth-authorization-server")
+                self._send(
+                    HTTPStatus.OK,
+                    {
+                        "issuer": base or "http://127.0.0.1",
+                        "token_endpoint": f"{base}/oauth/token",
+                        "grant_types_supported": [RFC8693_TOKEN_EXCHANGE_GRANT],
+                        "dpop_signing_alg_values_supported": ["ES256"],
+                    },
+                )
+                return
             if path == "/health":
                 self._send(
                     HTTPStatus.OK,
@@ -162,29 +194,175 @@ def make_handler(
 
         def _handle_webhook(self, provider: str, raw: bytes) -> None:
             secret = stripe_secret if provider == "stripe" else polar_secret
-            sig_header = "X-Stripe-Signature" if provider == "stripe" else "X-Polar-Signature"
-            sig = self.headers.get(sig_header, "")
-            if not verify_hmac_sha256(raw, sig, secret):
-                self._send(HTTPStatus.UNAUTHORIZED, {"error": f"Invalid {provider} HMAC signature"})
-                return
+            wh_id = self.headers.get("webhook-id", "").strip()
+            wh_ts = self.headers.get("webhook-timestamp", "").strip()
+            wh_sig = self.headers.get("webhook-signature", "").strip()
+            if provider == "polar" and wh_id and wh_ts and wh_sig:
+                if not verify_standard_webhook(
+                    raw,
+                    webhook_id=wh_id,
+                    webhook_timestamp=wh_ts,
+                    webhook_signature=wh_sig,
+                    secret=secret,
+                ):
+                    self._send(HTTPStatus.UNAUTHORIZED, {"error": "Invalid Polar Standard Webhooks signature"})
+                    return
+            else:
+                sig_header = "X-Stripe-Signature" if provider == "stripe" else "X-Polar-Signature"
+                sig = self.headers.get(sig_header, "")
+                if not verify_hmac_sha256(raw, sig, secret):
+                    self._send(HTTPStatus.UNAUTHORIZED, {"error": f"Invalid {provider} HMAC signature"})
+                    return
             try:
                 ev = json.loads(raw.decode("utf-8"))
-                event_id = str(ev["event_id"]).strip()
-                api_key = str(ev["api_key"]).strip()
-                credit_micro = int(ev.get("credit_micro") or usd_to_micro(ev["credit_usd"]))
-                plan = str(ev.get("plan", "prepaid_pro"))
-                result = store.apply_credit_webhook(
-                    event_id=event_id,
-                    provider=provider,
-                    api_key=api_key,
-                    credit_micro=credit_micro,
-                    plan=plan,
-                )
+                if provider == "polar":
+                    parsed = parse_polar_entitlement_event(
+                        ev,
+                        fallback_event_id=wh_id,
+                        usd_to_micro_fn=usd_to_micro,
+                    )
+                    result = store.apply_entitlement_action(
+                        event_id=str(parsed["event_id"]),
+                        provider="polar",
+                        api_key=str(parsed["api_key"]),
+                        action=str(parsed["action"]),
+                        plan=str(parsed["plan"]),
+                        credit_micro=int(parsed.get("credit_micro", 0)),
+                        balance_micro=int(parsed.get("balance_micro", 0)),
+                    )
+                else:
+                    event_id = str(ev["event_id"]).strip()
+                    api_key = str(ev["api_key"]).strip()
+                    credit_micro = int(ev.get("credit_micro") or usd_to_micro(ev["credit_usd"]))
+                    plan = str(ev.get("plan", "prepaid_pro"))
+                    result = store.apply_credit_webhook(
+                        event_id=event_id,
+                        provider=provider,
+                        api_key=api_key,
+                        credit_micro=credit_micro,
+                        plan=plan,
+                    )
                 self._send(HTTPStatus.OK, result)
             except (KeyError, ValueError, TypeError, json.JSONDecodeError) as exc:
                 self._send(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
 
-        def _handle_mcp(self, raw: bytes, api_key: str) -> None:
+        def _handle_token_exchange(self, raw: bytes) -> None:
+            dpop_hdr = self.headers.get("DPoP", "").strip()
+            if not dpop_hdr:
+                self._send(HTTPStatus.BAD_REQUEST, {"error": "invalid_dpop_proof", "error_description": "Missing DPoP proof header"})
+                return
+            now = int(time.time())
+            try:
+                proof = verify_dpop_proof(dpop_hdr, http_method="POST", http_uri=self._request_uri(), now_epoch=now)
+            except (ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
+                self._send(HTTPStatus.BAD_REQUEST, {"error": "invalid_dpop_proof", "error_description": str(exc)})
+                return
+            if not store.claim_dpop_jti(
+                jti=str(proof["jti"]), jkt=str(proof["jkt"]), expires_epoch=int(proof["expires_epoch"]), now_epoch=now
+            ):
+                self._send(HTTPStatus.UNAUTHORIZED, {"error": "invalid_dpop_proof", "error_description": "Replayed DPoP jti"})
+                return
+
+            ctype = self.headers.get("Content-Type", "").lower()
+            try:
+                if "application/json" in ctype:
+                    body = json.loads(raw.decode("utf-8"))
+                else:
+                    qs = parse_qs(raw.decode("utf-8"), keep_blank_values=False)
+                    body = {k: v[0] for k, v in qs.items() if v}
+                if str(body.get("grant_type", "")) != RFC8693_TOKEN_EXCHANGE_GRANT:
+                    self._send(HTTPStatus.BAD_REQUEST, {"error": "unsupported_grant_type"})
+                    return
+                parent_key = str(body.get("subject_token", "")).strip()
+                if not parent_key:
+                    self._send(HTTPStatus.BAD_REQUEST, {"error": "invalid_request", "error_description": "Missing subject_token"})
+                    return
+                scope_raw = str(body.get("scope", "")).strip()
+                allowed_tools: list[str] = []
+                for item in scope_raw.replace(",", " ").split():
+                    tool_id = item.removeprefix("tool:").strip()
+                    if tool_id and tool_id not in allowed_tools:
+                        allowed_tools.append(tool_id)
+                if not allowed_tools:
+                    allowed_tools = [str(t["name"]) for t in BUILTIN_TOOLS]
+                if "max_budget_micro" in body:
+                    req_budget = int(body["max_budget_micro"])
+                elif "max_budget_usd" in body:
+                    req_budget = usd_to_micro(body["max_budget_usd"])
+                else:
+                    req_budget = 50_000
+                ttl_sec = max(10, min(3600, int(body.get("expires_in", 300))))
+                exp = now + ttl_sec
+                tok_jti = f"sub_{secrets.token_hex(12)}"
+                reg = store.register_delegated_token(
+                    token_jti=tok_jti,
+                    parent_api_key=parent_key,
+                    jkt=str(proof["jkt"]),
+                    allowed_tools=allowed_tools,
+                    max_budget_micro=req_budget,
+                    expires_epoch=exp,
+                )
+                eff_budget = int(reg["effective_budget_micro"])
+                claims = {
+                    "jti": tok_jti,
+                    "sub": parent_key,
+                    "iat": now,
+                    "exp": exp,
+                    "cnf": {"jkt": str(proof["jkt"])},
+                    "tools": allowed_tools,
+                    "max_budget_micro": eff_budget,
+                }
+                jwt_tok = mint_delegated_token(claims, effective_token_secret)
+                self._send(
+                    HTTPStatus.OK,
+                    {
+                        "access_token": jwt_tok,
+                        "issued_token_type": RFC8693_ACCESS_TOKEN_TYPE,
+                        "token_type": "DPoP",
+                        "expires_in": ttl_sec,
+                        "scope": " ".join(f"tool:{t}" for t in allowed_tools),
+                        "max_budget_micro": eff_budget,
+                    },
+                )
+            except PermissionError as exc:
+                self._send(HTTPStatus.PAYMENT_REQUIRED, {"error": "insufficient_parent_credits", "error_description": str(exc)})
+            except (ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
+                self._send(HTTPStatus.BAD_REQUEST, {"error": "invalid_request", "error_description": str(exc)})
+
+        def _authenticate_dpop_subagent(self) -> tuple[dict[str, Any] | None, tuple[int, str] | None]:
+            auth_hdr = self.headers.get("Authorization", "").strip()
+            if not auth_hdr:
+                return None, None
+            if not auth_hdr.startswith("DPoP "):
+                return None, (HTTPStatus.UNAUTHORIZED, "Unsupported Authorization scheme (expected DPoP)")
+            access_tok = auth_hdr[5:].strip()
+            dpop_hdr = self.headers.get("DPoP", "").strip()
+            if not access_tok or not dpop_hdr:
+                return None, (HTTPStatus.UNAUTHORIZED, "Missing DPoP token or DPoP proof header")
+            now = int(time.time())
+            try:
+                claims = verify_delegated_token(access_tok, effective_token_secret, now_epoch=now)
+                cnf = claims.get("cnf")
+                jkt = str(cnf.get("jkt", "")) if isinstance(cnf, dict) else ""
+                if not jkt:
+                    return None, (HTTPStatus.UNAUTHORIZED, "Delegated token missing cnf.jkt binding")
+                proof = verify_dpop_proof(
+                    dpop_hdr,
+                    http_method="POST",
+                    http_uri=self._request_uri(),
+                    access_token=access_tok,
+                    expected_jkt=jkt,
+                    now_epoch=now,
+                )
+            except (ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
+                return None, (HTTPStatus.UNAUTHORIZED, str(exc))
+            if not store.claim_dpop_jti(
+                jti=str(proof["jti"]), jkt=jkt, expires_epoch=int(proof["expires_epoch"]), now_epoch=now
+            ):
+                return None, (HTTPStatus.UNAUTHORIZED, "Replayed DPoP proof jti")
+            return claims, None
+
+        def _handle_mcp(self, raw: bytes, api_key: str, delegated_claims: dict[str, Any] | None = None) -> None:
             t0 = time.perf_counter_ns()
             try:
                 rpc = json.loads(raw.decode("utf-8"))
@@ -225,9 +403,13 @@ def make_handler(
                 return
 
             if method == "tools/list":
+                visible_tools = BUILTIN_TOOLS
+                if delegated_claims is not None:
+                    allowed_set = set(delegated_claims.get("tools", []))
+                    visible_tools = [t for t in BUILTIN_TOOLS if str(t["name"]) in allowed_set]
                 self._send(
                     HTTPStatus.OK,
-                    {"jsonrpc": "2.0", "id": req_id, "result": {"tools": BUILTIN_TOOLS}},
+                    {"jsonrpc": "2.0", "id": req_id, "result": {"tools": visible_tools}},
                 )
                 return
 
@@ -249,6 +431,33 @@ def make_handler(
             args = params.get("arguments") or {}
             raw_meta = params.get("_meta")
             meta: dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
+
+            if delegated_claims is not None:
+                allowed_list = delegated_claims.get("tools", [])
+                if not isinstance(allowed_list, list) or tool_name not in allowed_list:
+                    lat_us = (time.perf_counter_ns() - t0) // 1_000
+                    chain = store.append_audit(
+                        api_key=api_key,
+                        tool_name=tool_name,
+                        verdict="BLOCKED_SUBAGENT_SCOPE",
+                        matched_rules=("rfc8693_scope_violation",),
+                        cost_micro=0,
+                        redactions=0,
+                        latency_us=lat_us,
+                    )
+                    self._send(
+                        HTTPStatus.FORBIDDEN,
+                        {
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": {
+                                "code": -32005,
+                                "message": f"Delegated subagent token is not authorized for tool: {tool_name}",
+                                "data": {"allowed_tools": allowed_list, "audit": chain},
+                            },
+                        },
+                    )
+                    return
 
             # 1. Exact rational rate limiter
             rl_ok, rem_milli, retry_sec = bucket.consume(api_key, cost_milli=1_000)
@@ -299,7 +508,13 @@ def make_handler(
 
             # 3. Atomic SQLite WAL micro-credit metering (HTTP 402 + x402 payment challenge)
             cost_micro = tool_prices.get(tool_name, 10_000)
-            paid, meter = store.charge_micro(api_key, cost_micro)
+            if delegated_claims is not None:
+                paid, meter = store.charge_delegated_micro(
+                    token_jti=str(delegated_claims["jti"]),
+                    cost_micro=cost_micro,
+                )
+            else:
+                paid, meter = store.charge_micro(api_key, cost_micro)
             if not paid:
                 lat_us = (time.perf_counter_ns() - t0) // 1_000
                 chain = store.append_audit(
@@ -421,9 +636,23 @@ def make_handler(
             length = int(self.headers.get("Content-Length", "0"))
             raw = self.rfile.read(min(length, 2 * 1024 * 1024))
 
+            if path == "/oauth/token":
+                self._handle_token_exchange(raw)
+                return
             if path == "/mcp":
-                api_key = self.headers.get("X-API-Key", "anon-trial").strip() or "anon-trial"
-                self._handle_mcp(raw, api_key)
+                delegated_claims, auth_err = self._authenticate_dpop_subagent()
+                if auth_err is not None:
+                    self._send(
+                        auth_err[0],
+                        {"jsonrpc": "2.0", "id": None, "error": {"code": -32001, "message": auth_err[1]}},
+                        extra_headers={"WWW-Authenticate": 'DPoP algs="ES256"'},
+                    )
+                    return
+                if delegated_claims is not None:
+                    api_key = str(delegated_claims["sub"])
+                else:
+                    api_key = self.headers.get("X-API-Key", "anon-trial").strip() or "anon-trial"
+                self._handle_mcp(raw, api_key, delegated_claims=delegated_claims)
                 return
             if path == "/webhooks/stripe":
                 self._handle_webhook("stripe", raw)
@@ -446,6 +675,7 @@ def create_server(
     refill_per_sec_milli: int = 2_000,
     stripe_secret: str | None = None,
     polar_secret: str | None = None,
+    token_secret: str | None = None,
     upstream_url: str = "",
     threat_feed_path: Path | None = None,
 ) -> ThreadingHTTPServer:
@@ -462,6 +692,7 @@ def create_server(
         tool_prices=dict(DEFAULT_TOOL_PRICES_MICRO),
         stripe_secret=stripe_secret or os.environ.get("STRIPE_WEBHOOK_SECRET", "whsec_local_stripe"),
         polar_secret=polar_secret or os.environ.get("POLAR_WEBHOOK_SECRET", "whsec_local_polar"),
+        token_secret=token_secret or os.environ.get("LIMESIS_TOKEN_SECRET", secrets.token_hex(32)),
         checkout_url=os.environ.get("CHECKOUT_URL", "https://polar.sh/"),
         upstream_url=upstream_url or os.environ.get("UPSTREAM_MCP_URL", ""),
         extra_rules=extra_rules,

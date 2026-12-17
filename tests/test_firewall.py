@@ -289,3 +289,186 @@ def test_nanosecond_remainder_conservation_stateless_headers_and_threat_feed(tmp
         fw_srv.server_close()
         up_srv.shutdown()
         up_srv.server_close()
+
+
+def test_dpop_es256_rfc8693_subagent_attenuation_and_polar_standard_webhooks(tmp_path: Path) -> None:
+    import base64
+    import time
+
+    from mcp_firewall.dpop import (
+        RFC8693_TOKEN_EXCHANGE_GRANT,
+        b64url_encode,
+        generate_es256_keypair,
+        sign_es256_jws,
+    )
+
+    raw_secret_bytes = b"polar_std_wh_key_32bytes_minimum!"
+    polar_whsec = "whsec_" + base64.b64encode(raw_secret_bytes).decode("ascii")
+    srv = create_server(
+        host="127.0.0.1",
+        port=0,
+        db_path=tmp_path / "dpop_polar.db",
+        initial_free_micro=0,
+        polar_secret=polar_whsec,
+        token_secret="unit_test_gateway_token_secret_32b",
+    )
+    port = srv.server_address[1]
+    base_url = f"http://127.0.0.1:{port}"
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        # 1. OAuth metadata advertises RFC 8693 token-exchange and ES256 DPoP
+        with urllib.request.urlopen(f"{base_url}/.well-known/oauth-authorization-server", timeout=5) as rm:
+            meta = json.loads(rm.read().decode("utf-8"))
+            assert meta["dpop_signing_alg_values_supported"] == ["ES256"]
+            assert RFC8693_TOKEN_EXCHANGE_GRANT in meta["grant_types_supported"]
+
+        # 2. Polar Standard Webhooks (`order.paid` in cents -> $0.20 = 200,000 micro-USD)
+        now = int(time.time())
+        wh_id = "msg_polar_order_001"
+        order_payload = json.dumps({
+            "type": "order.paid",
+            "data": {
+                "id": "ord_99",
+                "amount": 20,  # 20 cents = $0.20 = 200,000 micro-USD
+                "metadata": {"api_key": "parent-agent-1", "plan": "polar_pro"},
+            },
+        }).encode()
+        signed_msg = f"{wh_id}.{now}.".encode() + order_payload
+        v1_sig = "v1," + base64.b64encode(hmac.new(raw_secret_bytes, signed_msg, hashlib.sha256).digest()).decode("ascii")
+        # Tampered amount (999 cents instead of 20 cents) with original signature must fail with HTTP 401
+        st_wh, _body_wh, _ = _post_json(
+            f"{base_url}/webhooks/polar",
+            {"type": "order.paid", "data": {"id": "ord_99", "amount": 999, "metadata": {"api_key": "parent-agent-1"}}},
+            headers={"webhook-id": wh_id, "webhook-timestamp": str(now), "webhook-signature": v1_sig},
+        )
+        assert st_wh == 401
+        req_wh = urllib.request.Request(
+            f"{base_url}/webhooks/polar",
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "webhook-id": wh_id,
+                "webhook-timestamp": str(now),
+                "webhook-signature": v1_sig,
+            },
+            data=order_payload,
+        )
+        with urllib.request.urlopen(req_wh, timeout=5) as r_ok:
+            wh_res = json.loads(r_ok.read().decode("utf-8"))
+            assert wh_res["applied"] is True
+            assert wh_res["balance_micro"] == 200_000
+            assert wh_res["plan"] == "polar_pro"
+
+        # 3. Subagent generates NIST P-256 keypair and exchanges parent token via RFC 8693 + DPoP
+        sub_priv, sub_jwk = generate_es256_keypair()
+        dpop_hdr_1 = sign_es256_jws(
+            {"typ": "dpop+jwt", "alg": "ES256", "jwk": sub_jwk},
+            {"jti": "proof-token-1", "htm": "POST", "htu": f"{base_url}/oauth/token", "iat": now},
+            sub_priv,
+        )
+        st_ex, ex_body, _ = _post_json(
+            f"{base_url}/oauth/token",
+            {
+                "grant_type": RFC8693_TOKEN_EXCHANGE_GRANT,
+                "subject_token": "parent-agent-1",
+                "scope": "tool:firewall_inspect",
+                "max_budget_micro": 15_000,  # Only enough for ONE $0.01 firewall_inspect call!
+                "expires_in": 120,
+            },
+            headers={"DPoP": dpop_hdr_1},
+        )
+        assert st_ex == 200
+        assert ex_body["token_type"] == "DPoP"
+        assert ex_body["max_budget_micro"] == 15_000
+        sub_token = str(ex_body["access_token"])
+        ath = b64url_encode(hashlib.sha256(sub_token.encode("ascii")).digest())
+
+        # Replaying the exact same DPoP proof jti is rejected immediately (HTTP 401)
+        st_rep, _, _ = _post_json(
+            f"{base_url}/oauth/token",
+            {"grant_type": RFC8693_TOKEN_EXCHANGE_GRANT, "subject_token": "parent-agent-1"},
+            headers={"DPoP": dpop_hdr_1},
+        )
+        assert st_rep == 401
+
+        # 4. Attenuated subagent calls out-of-scope `ledger_quote` -> blocked with HTTP 403 (-32005)
+        dpop_scope_blk = sign_es256_jws(
+            {"typ": "dpop+jwt", "alg": "ES256", "jwk": sub_jwk},
+            {"jti": "proof-mcp-1", "htm": "POST", "htu": f"{base_url}/mcp", "iat": now, "ath": ath},
+            sub_priv,
+        )
+        st_sc, sc_body, _ = _post_json(
+            f"{base_url}/mcp",
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "ledger_quote", "arguments": {"gross_usd": "10"}}},
+            headers={"Authorization": f"DPoP {sub_token}", "DPoP": dpop_scope_blk},
+        )
+        assert st_sc == 403 and sc_body["error"]["code"] == -32005
+
+        # 5. Stolen token signed with attacker's different P-256 key -> rejected with HTTP 401 (cnf.jkt mismatch)
+        atk_priv, atk_jwk = generate_es256_keypair()
+        dpop_stolen = sign_es256_jws(
+            {"typ": "dpop+jwt", "alg": "ES256", "jwk": atk_jwk},
+            {"jti": "proof-atk-1", "htm": "POST", "htu": f"{base_url}/mcp", "iat": now, "ath": ath},
+            atk_priv,
+        )
+        st_atk, _, _ = _post_json(
+            f"{base_url}/mcp",
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "firewall_inspect", "arguments": {"text": "ok"}}},
+            headers={"Authorization": f"DPoP {sub_token}", "DPoP": dpop_stolen},
+        )
+        assert st_atk == 401
+
+        # 6. First in-scope `firewall_inspect` ($0.01 = 10,000 micro) succeeds; second hits subagent $0.015 cap (HTTP 402)
+        dpop_ok1 = sign_es256_jws(
+            {"typ": "dpop+jwt", "alg": "ES256", "jwk": sub_jwk},
+            {"jti": "proof-mcp-2", "htm": "POST", "htu": f"{base_url}/mcp", "iat": now, "ath": ath},
+            sub_priv,
+        )
+        st_m1, m1_body, _ = _post_json(
+            f"{base_url}/mcp",
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "firewall_inspect", "arguments": {"text": "hello"}}},
+            headers={"Authorization": f"DPoP {sub_token}", "DPoP": dpop_ok1},
+        )
+        assert st_m1 == 200
+        assert m1_body["result"]["structuredContent"]["meter"]["balance_micro"] == 5_000
+        assert m1_body["result"]["structuredContent"]["meter"]["parent_balance_micro"] == 190_000
+
+        dpop_ok2 = sign_es256_jws(
+            {"typ": "dpop+jwt", "alg": "ES256", "jwk": sub_jwk},
+            {"jti": "proof-mcp-3", "htm": "POST", "htu": f"{base_url}/mcp", "iat": now, "ath": ath},
+            sub_priv,
+        )
+        st_m2, m2_body, _ = _post_json(
+            f"{base_url}/mcp",
+            {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "firewall_inspect", "arguments": {"text": "hello 2"}}},
+            headers={"Authorization": f"DPoP {sub_token}", "DPoP": dpop_ok2},
+        )
+        assert st_m2 == 402
+        assert m2_body["error"]["data"]["meter"]["reason"] == "subagent_budget_cap_exceeded"
+
+        # 7. Polar `subscription.revoked` Standard Webhook zeroes remaining parent entitlement
+        rev_id = "msg_polar_revoke_002"
+        rev_payload = json.dumps({
+            "type": "subscription.revoked",
+            "data": {"id": "sub_99", "customer": {"external_id": "parent-agent-1"}},
+        }).encode()
+        rev_sig = "v1," + base64.b64encode(
+            hmac.new(raw_secret_bytes, f"{rev_id}.{now}.".encode() + rev_payload, hashlib.sha256).digest()
+        ).decode("ascii")
+        req_rev = urllib.request.Request(
+            f"{base_url}/webhooks/polar",
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "webhook-id": rev_id,
+                "webhook-timestamp": str(now),
+                "webhook-signature": rev_sig,
+            },
+            data=rev_payload,
+        )
+        with urllib.request.urlopen(req_rev, timeout=5) as r_rev:
+            rev_res = json.loads(r_rev.read().decode("utf-8"))
+            assert rev_res["applied"] is True and rev_res["balance_micro"] == 0 and rev_res["plan"] == "revoked"
+    finally:
+        srv.shutdown()
+        srv.server_close()
