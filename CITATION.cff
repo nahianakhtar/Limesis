@@ -2,7 +2,7 @@ cff-version: 1.2.0
 message: "If you use Limesis in research, benchmarks, or production software, please cite it as below."
 type: software
 title: "Limesis: Deterministic Security Policy and Billing Firewall for MCP"
-version: 1.1.0
+version: 1.1.1
 date-released: "2026-12-17"
 license: Apache-2.0
 url: "https://subvenyx.com/notes/Limesis.html"

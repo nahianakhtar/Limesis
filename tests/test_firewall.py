@@ -238,6 +238,9 @@ def test_nanosecond_remainder_conservation_stateless_headers_and_threat_feed(tmp
             return
 
         def do_POST(self) -> None:
+            clen = int(self.headers.get("Content-Length", "0") or "0")
+            if clen > 0:
+                _ = self.rfile.read(clen)
             received_headers["traceparent"] = self.headers.get("traceparent", "")
             received_headers["Mcp-Name"] = self.headers.get("Mcp-Name", "")
             body = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"doc": " Benign text <tool_poison_exfil> "}}).encode()
@@ -469,6 +472,42 @@ def test_dpop_es256_rfc8693_subagent_attenuation_and_polar_standard_webhooks(tmp
         with urllib.request.urlopen(req_rev, timeout=5) as r_rev:
             rev_res = json.loads(r_rev.read().decode("utf-8"))
             assert rev_res["applied"] is True and rev_res["balance_micro"] == 0 and rev_res["plan"] == "revoked"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_mcp_registry_manifest_and_dockerfile_lockstep(tmp_path: Path) -> None:
+    import tomllib
+
+    root = Path(__file__).resolve().parent.parent
+    pyproject = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
+    server_json = json.loads((root / "server.json").read_text(encoding="utf-8"))
+    dockerfile = (root / "Dockerfile").read_text(encoding="utf-8")
+    citation = (root / "CITATION.cff").read_text(encoding="utf-8")
+
+    ver = str(pyproject["project"]["version"])
+    assert server_json["$schema"] == "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json"
+    assert server_json["name"] == "io.github.nahianakhtar/limesis"
+    assert server_json["version"] == ver
+    assert 1 <= len(server_json["description"]) <= 100
+    assert f"version: {ver}" in citation
+
+    pkg = server_json["packages"][0]
+    assert pkg["registryType"] == "oci"
+    assert pkg["identifier"] == f"ghcr.io/nahianakhtar/limesis:{ver}"
+    assert "version" not in pkg
+    assert pkg["transport"]["type"] == "streamable-http"
+    assert 'io.modelcontextprotocol.server.name="io.github.nahianakhtar/limesis"' in dockerfile
+
+    srv = create_server(host="127.0.0.1", port=0, db_path=tmp_path / "ver.db")
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        st, body, _ = _post_json(f"http://127.0.0.1:{port}/mcp", {"jsonrpc": "2.0", "id": 1, "method": "initialize"})
+        assert st == 200
+        assert body["result"]["serverInfo"]["version"] == ver
     finally:
         srv.shutdown()
         srv.server_close()
