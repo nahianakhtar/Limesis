@@ -238,6 +238,9 @@ def test_nanosecond_remainder_conservation_stateless_headers_and_threat_feed(tmp
             return
 
         def do_POST(self) -> None:
+            clen = int(self.headers.get("Content-Length", "0") or "0")
+            if clen > 0:
+                _ = self.rfile.read(clen)
             received_headers["traceparent"] = self.headers.get("traceparent", "")
             received_headers["Mcp-Name"] = self.headers.get("Mcp-Name", "")
             body = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"doc": " Benign text <tool_poison_exfil> "}}).encode()

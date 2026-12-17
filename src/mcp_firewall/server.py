@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import re
@@ -568,8 +569,18 @@ def make_handler(
             except KeyError as exc:
                 self._send(HTTPStatus.NOT_FOUND, {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": str(exc)}})
                 return
-            except (ValueError, TypeError, urllib.error.URLError) as exc:
+            except (ValueError, TypeError) as exc:
                 self._send(HTTPStatus.BAD_REQUEST, {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": str(exc)}})
+                return
+            except (urllib.error.URLError, http.client.HTTPException, OSError) as exc:
+                self._send(
+                    HTTPStatus.BAD_GATEWAY,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {"code": -32005, "message": f"Upstream MCP transport error: {exc}"},
+                    },
+                )
                 return
 
             out_verdict = scan_and_scrub(
