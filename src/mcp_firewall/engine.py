@@ -15,7 +15,9 @@ from pathlib import Path
 from typing import Any
 
 MICRO_SCALE = Decimal(1_000_000)
-MCP_PROTOCOL_VERSION = "2025-11-25"
+MCP_PROTOCOL_VERSION = "2026-07-28"
+SUPPORTED_MCP_VERSIONS: tuple[str, ...] = ("2025-11-25", "2026-07-28", "2027-03-30")
+NS_PER_SEC = 1_000_000_000
 GENESIS_HASH = "0" * 64
 
 INJECTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -81,15 +83,21 @@ class FirewallVerdict:
     sanitized_payload: Any
 
 
-def scan_and_scrub(payload: Any, *, block_on_injection: bool = True) -> FirewallVerdict:
+def scan_and_scrub(
+    payload: Any,
+    *,
+    block_on_injection: bool = True,
+    extra_injection_patterns: tuple[tuple[str, re.Pattern[str]], ...] = (),
+) -> FirewallVerdict:
     """Recursively scan for prompt injection / SSRF / traversal and scrub secrets/PII."""
     matched: list[str] = []
     redactions = 0
+    active_rules = INJECTION_PATTERNS + extra_injection_patterns
 
     def _walk(node: Any) -> Any:
         nonlocal redactions
         if isinstance(node, str):
-            for rule_name, pattern in INJECTION_PATTERNS:
+            for rule_name, pattern in active_rules:
                 if pattern.search(node) and rule_name not in matched:
                     matched.append(rule_name)
             cleaned = node
@@ -113,14 +121,27 @@ def scan_and_scrub(payload: Any, *, block_on_injection: bool = True) -> Firewall
     )
 
 
+def load_threat_feed_rules(path: Path) -> tuple[tuple[str, re.Pattern[str]], ...]:
+    """Load signed or curated dynamic MCP injection/CVE regex signatures from JSON."""
+    if not path.is_file():
+        return ()
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    entries = raw.get("rules", []) if isinstance(raw, dict) else []
+    compiled: list[tuple[str, re.Pattern[str]]] = []
+    for item in entries:
+        if isinstance(item, dict) and "id" in item and "pattern" in item:
+            compiled.append((str(item["id"]), re.compile(str(item["pattern"]), re.IGNORECASE)))
+    return tuple(compiled)
+
+
 class RationalTokenBucket:
-    """Exact integer milli-token rate limiter with per-tenant policy TOML burst overrides and zero float drift."""
+    """Exact integer milli-token rate limiter with nanosecond remainder conservation and zero float drift."""
 
     def __init__(self, capacity_milli: int = 10_000, refill_per_sec_milli: int = 2_000) -> None:
         self.capacity_milli = capacity_milli
         self.refill_per_sec_milli = refill_per_sec_milli
         self._lock = threading.Lock()
-        self._state: dict[str, tuple[int, int]] = {}  # key -> (tokens_milli, last_ns)
+        self._state: dict[str, tuple[int, int, int]] = {}  # key -> (tokens_milli, rem_ns_num, last_ns)
         self._tenant_overrides: dict[str, tuple[int, int]] = {}  # key -> (cap_milli, refill_per_sec_milli)
 
     def set_tenant_burst_override(self, tenant_key: str, burst_tokens_per_minute: int) -> None:
@@ -152,18 +173,20 @@ class RationalTokenBucket:
             cap_milli, refill_milli = self._tenant_overrides.get(
                 tenant_key, (self.capacity_milli, self.refill_per_sec_milli)
             )
-            tokens, last_ns = self._state.get(tenant_key, (cap_milli, ts))
+            tokens, rem_num, last_ns = self._state.get(tenant_key, (cap_milli, 0, ts))
             elapsed_ns = max(0, ts - last_ns)
-            refilled = (elapsed_ns * refill_milli) // 1_000_000_000
+            refilled, new_rem = divmod(rem_num + elapsed_ns * refill_milli, NS_PER_SEC)
             tokens = min(cap_milli, tokens + refilled)
+            if tokens == cap_milli:
+                new_rem = 0
             if tokens >= cost_milli:
                 tokens -= cost_milli
-                self._state[tenant_key] = (tokens, ts)
+                self._state[tenant_key] = (tokens, new_rem, ts)
                 return True, tokens, 0
             deficit = cost_milli - tokens
-            wait_ns = (deficit * 1_000_000_000 + refill_milli - 1) // refill_milli
-            retry_after_sec = max(1, math.ceil(wait_ns / 1_000_000_000))
-            self._state[tenant_key] = (tokens, ts)
+            wait_ns = max(0, deficit * NS_PER_SEC - new_rem + refill_milli - 1) // refill_milli
+            retry_after_sec = max(1, math.ceil(wait_ns / NS_PER_SEC))
+            self._state[tenant_key] = (tokens, new_rem, ts)
             return False, tokens, retry_after_sec
 
 
@@ -181,7 +204,7 @@ class FirewallLedgerStore:
         conn = sqlite3.connect(str(self.db_path), timeout=10.0, isolation_level=None, check_same_thread=False)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA synchronous=NORMAL;")
+        conn.execute("PRAGMA synchronous=FULL;")
         conn.execute("PRAGMA busy_timeout=5000;")
         return conn
 
