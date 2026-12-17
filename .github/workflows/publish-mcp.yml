@@ -87,23 +87,31 @@ jobs:
             org.opencontainers.image.source=https://github.com/nahianakhtar/Limesis
             org.opencontainers.image.version=${{ steps.meta.outputs.version }}
             org.opencontainers.image.licenses=Apache-2.0
-          annotations: |
-            index,manifest,manifest-descriptor:io.modelcontextprotocol.server.name=io.github.nahianakhtar/limesis
-            index,manifest,manifest-descriptor:org.opencontainers.image.source=https://github.com/nahianakhtar/Limesis
 
       - name: Verify anonymous public GHCR visibility and MCP ownership label
         run: |
           set -euo pipefail
           ver="${{ steps.meta.outputs.version }}"
-          tok="$(curl -fsS 'https://ghcr.io/token?scope=repository:nahianakhtar/limesis:pull' | jq -r '.token')"
+          tok="$(curl -s 'https://ghcr.io/token?scope=repository:nahianakhtar/limesis:pull' | jq -r '.token // empty')"
+          if [[ -z "$tok" ]]; then
+            echo "GHCR package nahianakhtar/limesis is private (anonymous pull token denied)." >&2
+            echo "Set GHCR package visibility to Public and re-run via workflow_dispatch before publishing immutable MCP Registry version." >&2
+            exit 1
+          fi
+          accept_hdr='Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json'
           status="$(curl -s -o /tmp/ghcr_manifest.json -w '%{http_code}' \
             -H "Authorization: Bearer ${tok}" \
-            -H 'Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json' \
+            -H "$accept_hdr" \
             "https://ghcr.io/v2/nahianakhtar/limesis/manifests/${ver}")"
           if [[ "$status" != "200" ]]; then
             echo "GHCR image ghcr.io/nahianakhtar/limesis:${ver} is not publicly readable yet (HTTP ${status})." >&2
             echo "Set GHCR package visibility to Public and re-run via workflow_dispatch before publishing immutable MCP Registry version." >&2
             exit 1
+          fi
+          sub_digest="$(jq -r '.manifests[0].digest // empty' /tmp/ghcr_manifest.json)"
+          if [[ -n "$sub_digest" ]]; then
+            curl -fsSL -H "Authorization: Bearer ${tok}" -H "$accept_hdr" \
+              "https://ghcr.io/v2/nahianakhtar/limesis/manifests/${sub_digest}" -o /tmp/ghcr_manifest.json
           fi
           cfg_digest="$(jq -r '.config.digest' /tmp/ghcr_manifest.json)"
           curl -fsSL -H "Authorization: Bearer ${tok}" \
