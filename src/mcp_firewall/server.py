@@ -396,7 +396,7 @@ def make_handler(
                         "result": {
                             "protocolVersion": negotiated_ver,
                             "capabilities": {"tools": {"listChanged": False}},
-                            "serverInfo": {"name": "mcp-billing-firewall", "version": "1.0.0"},
+                            "serverInfo": {"name": "mcp-billing-firewall", "version": "1.1.0"},
                         },
                     },
                 )
