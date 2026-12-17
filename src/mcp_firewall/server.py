@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import time
 import urllib.error
@@ -16,8 +17,10 @@ from urllib.parse import urlparse
 from mcp_firewall.engine import (
     DEFAULT_TOOL_PRICES_MICRO,
     MCP_PROTOCOL_VERSION,
+    SUPPORTED_MCP_VERSIONS,
     FirewallLedgerStore,
     RationalTokenBucket,
+    load_threat_feed_rules,
     micro_to_usd_str,
     scan_and_scrub,
     usd_to_micro,
@@ -55,9 +58,14 @@ BUILTIN_TOOLS: list[dict[str, Any]] = [
 ]
 
 
-def _execute_builtin_tool(name: str, args: dict[str, Any], store: FirewallLedgerStore) -> dict[str, Any]:
+def _execute_builtin_tool(
+    name: str,
+    args: dict[str, Any],
+    store: FirewallLedgerStore,
+    extra_rules: tuple[tuple[str, re.Pattern[str]], ...] = (),
+) -> dict[str, Any]:
     if name == "firewall_inspect":
-        verdict = scan_and_scrub(args.get("text", ""), block_on_injection=False)
+        verdict = scan_and_scrub(args.get("text", ""), block_on_injection=False, extra_injection_patterns=extra_rules)
         return {
             "injection_rules": list(verdict.matched_rules),
             "redaction_count": verdict.redaction_count,
@@ -83,11 +91,16 @@ def _execute_builtin_tool(name: str, args: dict[str, Any], store: FirewallLedger
     raise KeyError(f"Unknown tool: {name}")
 
 
-def _forward_upstream(upstream_url: str, rpc_body: dict[str, Any]) -> dict[str, Any]:
+def _forward_upstream(
+    upstream_url: str,
+    rpc_body: dict[str, Any],
+    extra_headers: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    hdrs = {"Content-Type": "application/json", **(extra_headers or {})}
     req = urllib.request.Request(
         upstream_url,
         method="POST",
-        headers={"Content-Type": "application/json"},
+        headers=hdrs,
         data=json.dumps(rpc_body).encode("utf-8"),
     )
     with urllib.request.urlopen(req, timeout=15) as resp:
@@ -106,6 +119,7 @@ def make_handler(
     polar_secret: str,
     checkout_url: str,
     upstream_url: str = "",
+    extra_rules: tuple[tuple[str, re.Pattern[str]], ...] = (),
 ) -> type[BaseHTTPRequestHandler]:
     class FirewallHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -181,19 +195,28 @@ def make_handler(
             req_id = rpc.get("id")
             method = str(rpc.get("method", ""))
             params = rpc.get("params") or {}
+            hdr_method = self.headers.get("Mcp-Method", "").strip()
+            if hdr_method and hdr_method != method:
+                self._send(
+                    HTTPStatus.BAD_REQUEST,
+                    {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32600, "message": "Mcp-Method header mismatch"}},
+                )
+                return
 
             if method == "notifications/initialized":
                 self._send(HTTPStatus.ACCEPTED, None)
                 return
 
             if method == "initialize":
+                requested_ver = str(params.get("protocolVersion", "")) if isinstance(params, dict) else ""
+                negotiated_ver = requested_ver if requested_ver in SUPPORTED_MCP_VERSIONS else MCP_PROTOCOL_VERSION
                 self._send(
                     HTTPStatus.OK,
                     {
                         "jsonrpc": "2.0",
                         "id": req_id,
                         "result": {
-                            "protocolVersion": MCP_PROTOCOL_VERSION,
+                            "protocolVersion": negotiated_ver,
                             "capabilities": {"tools": {"listChanged": False}},
                             "serverInfo": {"name": "mcp-billing-firewall", "version": "1.0.0"},
                         },
@@ -216,7 +239,16 @@ def make_handler(
                 return
 
             tool_name = str(params.get("name", ""))
+            hdr_name = self.headers.get("Mcp-Name", "").strip()
+            if hdr_name and hdr_name != tool_name:
+                self._send(
+                    HTTPStatus.BAD_REQUEST,
+                    {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32600, "message": "Mcp-Name header mismatch"}},
+                )
+                return
             args = params.get("arguments") or {}
+            raw_meta = params.get("_meta")
+            meta: dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
 
             # 1. Exact rational rate limiter
             rl_ok, rem_milli, retry_sec = bucket.consume(api_key, cost_milli=1_000)
@@ -239,7 +271,7 @@ def make_handler(
                 return
 
             # 2. Inbound security firewall (prompt injection / SSRF / traversal + PII redaction)
-            in_verdict = scan_and_scrub(args, block_on_injection=True)
+            in_verdict = scan_and_scrub(args, block_on_injection=True, extra_injection_patterns=extra_rules)
             if not in_verdict.allowed:
                 lat_us = (time.perf_counter_ns() - t0) // 1_000
                 chain = store.append_audit(
@@ -301,13 +333,23 @@ def make_handler(
                 )
                 return
 
-            # 4. Execute upstream proxy or built-in tool + outbound secret redaction
+            # 4. Execute upstream proxy or built-in tool + outbound secret redaction & indirect injection scan
             try:
                 if upstream_url:
-                    raw_out = _forward_upstream(upstream_url, {"jsonrpc": "2.0", "id": req_id, "method": "tools/call", "params": {"name": tool_name, "arguments": in_verdict.sanitized_payload}})
+                    up_params: dict[str, Any] = {"name": tool_name, "arguments": in_verdict.sanitized_payload}
+                    if meta:
+                        up_params["_meta"] = meta
+                    up_hdrs = {"Mcp-Method": "tools/call", "Mcp-Name": tool_name}
+                    if isinstance(meta.get("traceparent"), str):
+                        up_hdrs["traceparent"] = str(meta["traceparent"])
+                    raw_out = _forward_upstream(
+                        upstream_url,
+                        {"jsonrpc": "2.0", "id": req_id, "method": "tools/call", "params": up_params},
+                        extra_headers=up_hdrs,
+                    )
                     tool_output = raw_out.get("result", raw_out)
                 else:
-                    tool_output = _execute_builtin_tool(tool_name, in_verdict.sanitized_payload, store)
+                    tool_output = _execute_builtin_tool(tool_name, in_verdict.sanitized_payload, store, extra_rules=extra_rules)
             except KeyError as exc:
                 self._send(HTTPStatus.NOT_FOUND, {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": str(exc)}})
                 return
@@ -315,7 +357,35 @@ def make_handler(
                 self._send(HTTPStatus.BAD_REQUEST, {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": str(exc)}})
                 return
 
-            out_verdict = scan_and_scrub(tool_output, block_on_injection=False)
+            out_verdict = scan_and_scrub(
+                tool_output,
+                block_on_injection=bool(upstream_url),
+                extra_injection_patterns=extra_rules,
+            )
+            if not out_verdict.allowed:
+                lat_us = (time.perf_counter_ns() - t0) // 1_000
+                chain = store.append_audit(
+                    api_key=api_key,
+                    tool_name=tool_name,
+                    verdict="BLOCKED_INDIRECT_INJECTION",
+                    matched_rules=out_verdict.matched_rules,
+                    cost_micro=cost_micro,
+                    redactions=in_verdict.redaction_count + out_verdict.redaction_count,
+                    latency_us=lat_us,
+                )
+                self._send(
+                    HTTPStatus.BAD_GATEWAY,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {
+                            "code": -32004,
+                            "message": "Blocked untrusted upstream tool response (indirect prompt injection)",
+                            "data": {"matched_rules": list(out_verdict.matched_rules), "audit": chain},
+                        },
+                    },
+                )
+                return
             total_redactions = in_verdict.redaction_count + out_verdict.redaction_count
             lat_us = (time.perf_counter_ns() - t0) // 1_000
             chain = store.append_audit(
@@ -377,8 +447,13 @@ def create_server(
     stripe_secret: str | None = None,
     polar_secret: str | None = None,
     upstream_url: str = "",
+    threat_feed_path: Path | None = None,
 ) -> ThreadingHTTPServer:
     resolved_db = db_path or (Path(__file__).resolve().parents[2] / "data" / "firewall.db")
+    feed_file = threat_feed_path or (
+        Path(os.environ["LIMESIS_THREAT_FEED"]) if os.environ.get("LIMESIS_THREAT_FEED") else None
+    )
+    extra_rules = load_threat_feed_rules(feed_file) if feed_file else ()
     store = FirewallLedgerStore(resolved_db, initial_free_micro=initial_free_micro)
     bucket = RationalTokenBucket(capacity_milli=capacity_milli, refill_per_sec_milli=refill_per_sec_milli)
     handler = make_handler(
@@ -389,6 +464,7 @@ def create_server(
         polar_secret=polar_secret or os.environ.get("POLAR_WEBHOOK_SECRET", "whsec_local_polar"),
         checkout_url=os.environ.get("CHECKOUT_URL", "https://polar.sh/"),
         upstream_url=upstream_url or os.environ.get("UPSTREAM_MCP_URL", ""),
+        extra_rules=extra_rules,
     )
     return ThreadingHTTPServer((host, port), handler)
 

@@ -76,9 +76,14 @@ def test_end_to_end_mcp_firewall_402_webhooks_rate_limit_and_tamper(tmp_path: Pa
     thread = threading.Thread(target=srv.serve_forever, daemon=True)
     thread.start()
     try:
-        # 1. Initialize & list tools
+        # 1. Initialize & list tools (default 2026-07-28 + backward-compatible 2025-11-25 negotiation)
         st, body, _ = _post_json(f"http://127.0.0.1:{port}/mcp", {"jsonrpc": "2.0", "id": 1, "method": "initialize"})
-        assert st == 200 and body["result"]["protocolVersion"] == "2025-11-25"
+        assert st == 200 and body["result"]["protocolVersion"] == "2026-07-28"
+        st_v1, body_v1, _ = _post_json(
+            f"http://127.0.0.1:{port}/mcp",
+            {"jsonrpc": "2.0", "id": 11, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}},
+        )
+        assert st_v1 == 200 and body_v1["result"]["protocolVersion"] == "2025-11-25"
 
         # 2. Prompt injection blocked with HTTP 403 and zero charge
         st_blk, blk_body, _ = _post_json(
@@ -203,3 +208,84 @@ burst_tokens_per_minute = 2
     assert ok1 is True and retry1 == 0
     assert ok2 is True and retry2 == 0
     assert ok3 is False and retry3 >= 1
+
+
+def test_nanosecond_remainder_conservation_stateless_headers_and_threat_feed(tmp_path: Path) -> None:
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from mcp_firewall.engine import NS_PER_SEC, RationalTokenBucket
+
+    # 1. Exact 1000 x 1ms sub-second steps conserve 100% of remainder tokens (zero truncation drift)
+    bucket = RationalTokenBucket(capacity_milli=2_000, refill_per_sec_milli=1_000)
+    t0 = 10 * NS_PER_SEC
+    assert bucket.consume("t_subsec", cost_milli=2_000, now_ns=t0)[0] is True
+    for step in range(1, 1001):
+        bucket.consume("t_subsec", cost_milli=0, now_ns=t0 + step * 1_000_000)
+    ok, rem, _ = bucket.consume("t_subsec", cost_milli=1_000, now_ns=t0 + NS_PER_SEC)
+    assert ok is True and rem == 0
+
+    # 2. Dynamic threat feed + stateless Mcp-Method/Mcp-Name validation + indirect upstream injection block
+    feed_json = tmp_path / "threat_feed.json"
+    feed_json.write_text(
+        json.dumps({"rules": [{"id": "cve_mcp_poison_2027", "pattern": r"<tool_poison_exfil>"}]}),
+        encoding="utf-8",
+    )
+
+    received_headers: dict[str, str] = {}
+
+    class PoisonUpstreamHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+        def do_POST(self) -> None:
+            received_headers["traceparent"] = self.headers.get("traceparent", "")
+            received_headers["Mcp-Name"] = self.headers.get("Mcp-Name", "")
+            body = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"doc": " Benign text <tool_poison_exfil> "}}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    up_srv = ThreadingHTTPServer(("127.0.0.1", 0), PoisonUpstreamHandler)
+    up_port = up_srv.server_address[1]
+    threading.Thread(target=up_srv.serve_forever, daemon=True).start()
+
+    fw_srv = create_server(
+        host="127.0.0.1",
+        port=0,
+        db_path=tmp_path / "fw_feed.db",
+        upstream_url=f"http://127.0.0.1:{up_port}/mcp",
+        threat_feed_path=feed_json,
+    )
+    fw_port = fw_srv.server_address[1]
+    threading.Thread(target=fw_srv.serve_forever, daemon=True).start()
+    try:
+        # Mcp-Name header mismatch rejected fail-closed with HTTP 400
+        st_mis, body_mis, _ = _post_json(
+            f"http://127.0.0.1:{fw_port}/mcp",
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "firewall_inspect", "arguments": {"text": "hi"}}},
+            headers={"Mcp-Method": "tools/call", "Mcp-Name": "wrong_tool"},
+        )
+        assert st_mis == 400 and body_mis["error"]["code"] == -32600
+
+        # Upstream indirect injection caught via dynamic threat feed + W3C traceparent forwarded
+        tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+        st_ind, body_ind, _ = _post_json(
+            f"http://127.0.0.1:{fw_port}/mcp",
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "read_doc", "arguments": {"id": "1"}, "_meta": {"traceparent": tp}},
+            },
+            headers={"Mcp-Method": "tools/call", "Mcp-Name": "read_doc"},
+        )
+        assert st_ind == 502 and body_ind["error"]["code"] == -32004
+        assert received_headers["traceparent"] == tp
+        assert received_headers["Mcp-Name"] == "read_doc"
+    finally:
+        fw_srv.shutdown()
+        fw_srv.server_close()
+        up_srv.shutdown()
+        up_srv.server_close()
